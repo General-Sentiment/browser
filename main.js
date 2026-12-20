@@ -337,6 +337,7 @@ function loadSettings() {
 let history = []
 let settings = {}
 let lastWindowBounds = null
+const visibleButtonPosition = { x: 16, y: 15 }
 const windows = new Map()  // webContentsId -> WindowState
 
 function loadWindowState() {
@@ -527,7 +528,7 @@ function injectSiteRules(webContents, url) {
 // ── Keyboard shortcuts (per-webContents, not global) ───────────────────────
 function registerShortcuts(contents, getState) {
   contents.on('before-input-event', (event, input) => {
-    if (input.type !== 'keyDown') return
+    if (input.type !== 'keyDown' || input.isComposing) return
     const state = getState()
     if (!state) return
 
@@ -536,8 +537,11 @@ function registerShortcuts(contents, getState) {
     // overlay renderer has focus. Blank-tab windows ignore it — there's no
     // page to fall back to.
     if (input.key === 'Escape' && !input.meta && !input.control && !input.shift && !input.alt) {
-      const ob = state.overlayView?.getBounds()
-      if (state.url && ob && ob.width > 0) {
+      // While the password gate is up, leave Escape to the overlay renderer.
+      // It cancels the gate and restores the address bar rather than closing
+      // the overlay out from under it.
+      if (state.gateActive) return
+      if (state.url && state.overlayVisible) {
         event.preventDefault()
         setOverlayVisibility(state, false)
       }
@@ -549,12 +553,7 @@ function registerShortcuts(contents, getState) {
 
     if (key === ',' && input.type === 'keyDown') {
       event.preventDefault()
-      if (state.overlayView) {
-        fitOverlay(state)
-        state.overlayView.webContents.focus()
-        state.win.setWindowButtonPosition({ x: 12, y: 12 })
-        state.overlayView.webContents.send('show-settings')
-      }
+      setOverlayVisibility(state, true, 'settings')
     } else if ((key === 'k' || key === 'l' || key === ';') && input.type === 'keyDown') {
       event.preventDefault()
       if (state.overlayView) state.overlayView.webContents.send('toggle-overlay')
@@ -563,12 +562,14 @@ function registerShortcuts(contents, getState) {
       openNewWindow()
     } else if (key === 'r' && !input.shift && input.type === 'keyDown') {
       event.preventDefault()
-      const overlayBounds = state.overlayView?.getBounds()
-      if (overlayBounds && overlayBounds.width > 0) {
+      if (state.overlayVisible) {
         state.overlayView.webContents.reload()
       } else if (state.view?.webContents) {
         state.view.webContents.reload()
       }
+    } else if (key === 'r' && input.shift && input.type === 'keyDown') {
+      event.preventDefault()
+      if (state.view?.webContents) state.view.webContents.reloadIgnoringCache()
     } else if (key === 'w' && !input.shift && input.type === 'keyDown') {
       event.preventDefault()
       state.win.close()
@@ -589,6 +590,8 @@ function createWindowState({ showOverlay = false } = {}) {
     view: null,
     url: '',
     title: '',
+    gateActive: false,
+    overlayVisible: showOverlay,
   }
 
   // ── Window ─────────────────────────────────────────────────────────────────
@@ -596,7 +599,7 @@ function createWindowState({ showOverlay = false } = {}) {
   // Pick the final traffic-light position up front. Setting it via the
   // constructor alone is unreliable — macOS paints them at the default
   // position first and then our value "takes", causing a visible shift.
-  const buttonPosition = showOverlay ? { x: 12, y: 12 } : { x: -20, y: -20 }
+  const buttonPosition = showOverlay ? visibleButtonPosition : { x: -20, y: -20 }
   state.win = new BrowserWindow({
     width: saved?.width || 1200,
     height: saved?.height || 800,
@@ -691,36 +694,19 @@ function createWindowState({ showOverlay = false } = {}) {
 
   state.win.on('resize', () => {
     fitView(state, state.view)
-    const ob = state.overlayView?.getBounds()
-    if (ob && ob.width > 0 && ob.height > 0) {
-      const wb = state.win.contentView.getBounds()
-      if (ob.width >= wb.width - 20 || ob.height >= wb.height - 20) {
-        fitOverlay(state)
-      }
-    }
+    if (state.overlayVisible) fitOverlay(state)
     saveBounds()
   })
 
   state.win.on('move', saveBounds)
 
   state.win.on('focus', () => {
-    if (!state.overlayView) return
-    if (state.url) {
-      const ob = state.overlayView.getBounds()
-      const wb = state.win.contentView.getBounds()
-      if (ob.width === wb.width && ob.height === wb.height) {
-        // Overlay is full-size, leave it
-      } else if (ob.width > 0) {
-        state.overlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
-      }
-      state.view.webContents.focus()
+    // Restore keyboard focus without resetting the current overlay or draft.
+    if (state.overlayVisible) {
+      fitOverlay(state)
+      state.overlayView.webContents.focus()
     } else {
-      // Blank tab: re-assert the overlay via the shared visibility
-      // function. After certain focus-switch sequences the WebContentsView
-      // layer can stop painting until its bounds are set again, and the
-      // URL input needs its focus restored so the user can type without
-      // clicking or pressing Cmd+L.
-      setOverlayVisibility(state, true)
+      state.view.webContents.focus()
     }
   })
 
@@ -748,9 +734,8 @@ function createWindowState({ showOverlay = false } = {}) {
     state.win = null
   })
 
-  state.overlayView.webContents.on('did-finish-load', () => {
+  state.overlayView.webContents.once('did-finish-load', () => {
     setTimeout(() => {
-      showOverlayIfBlank(state)
       // Reveal the window now that it's positioned and the overlay has
       // painted. show() also focuses, so a window opened from an external
       // app comes to front without a visible z-order flicker.
@@ -787,24 +772,22 @@ function notifyUI(state) {
 // on a blank-tab window (no URL has been loaded), the overlay is always
 // visible — the URL input is the only UI, so hiding it would strand the
 // user with no way to type. Any caller asking to hide gets overridden.
-function setOverlayVisibility(state, visible) {
+function setOverlayVisibility(state, visible, view = 'main') {
   if (!state || !state.win || state.win.isDestroyed() || !state.overlayView) return
   if (!state.url) visible = true
+  state.overlayVisible = visible
   if (visible) {
     fitOverlay(state)
     state.overlayView.webContents.focus()
-    state.win.setWindowButtonPosition({ x: 12, y: 12 })
-    state.overlayView.webContents.send('show-overlay')
+    state.win.setWindowButtonPosition(visibleButtonPosition)
+    state.overlayView.webContents.send(view === 'settings' ? 'show-settings' : 'show-overlay')
   } else {
+    state.gateActive = false
     state.overlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
     state.win.setWindowButtonPosition({ x: -20, y: -20 })
     state.overlayView.webContents.send('hide-overlay')
     state.view.webContents.focus()
   }
-}
-
-function showOverlayIfBlank(state) {
-  setOverlayVisibility(state, !state.url)
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -877,22 +860,21 @@ ipcMain.handle('clear-history', () => {
   return { ok: true, count: 0 }
 })
 
-// Initial overlay state, queried by the renderer on mount. The main-side
-// did-finish-load handler also sends a 'show-overlay' push, but if the
-// renderer's useEffect hasn't registered the listener in time the message
-// is lost and the overlay stays invisible. Pulling here closes the race.
+// Pull on mount so reloads don't depend on IPC listeners being ready.
 ipcMain.handle('get-overlay-state', (e) => {
   const state = stateFromEvent(e)
-  if (!state) return { blankTab: false, url: '', title: '' }
-  return { blankTab: !state.url, url: state.url, title: state.title }
+  if (!state) return null
+  const view = state.restoreView || 'main'
+  state.restoreView = null
+  state.gateActive = false
+  return { blankTab: !state.url, visible: state.overlayVisible, view, url: state.url, title: state.title }
 })
 
 ipcMain.handle('reload-ui', (e, restoreView) => {
   const state = stateFromEvent(e)
   if (!state?.overlayView) return
-  state.overlayView.webContents.once('did-finish-load', () => {
-    if (restoreView) state.overlayView.webContents.send('restore-view', restoreView)
-  })
+  state.restoreView = restoreView
+  if (!state.overlayVisible) state.overlayView.setBounds({ x: 0, y: 0, width: 0, height: 0 })
   state.overlayView.webContents.loadFile(path.join(getUIPath(), 'index.html'))
 })
 
@@ -900,10 +882,29 @@ ipcMain.handle('set-overlay-visible', (e, visible) => {
   setOverlayVisibility(stateFromEvent(e), visible)
 })
 
+// The overlay tells us when its password gate is showing so the Escape
+// shortcut above can defer to the renderer instead of hiding the overlay.
+ipcMain.handle('set-lock-gate', (e, active) => {
+  const state = stateFromEvent(e)
+  if (state) state.gateActive = !!active
+})
+
 ipcMain.handle('get-settings', () => settings)
 
 ipcMain.handle('save-settings', (e, newSettings) => {
   saveSettings(newSettings)
+})
+
+ipcMain.handle('set-window-size', (e, width, height) => {
+  const state = stateFromEvent(e)
+  if (!state?.win || state.win.isDestroyed()) return { success: false, error: 'no window' }
+  const w = Math.round(Number(width))
+  const h = Math.round(Number(height))
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 320 || h < 200 || w > 8192 || h > 8192) {
+    return { success: false, error: 'invalid dimensions' }
+  }
+  state.win.setSize(w, h, true)
+  return { success: true }
 })
 
 ipcMain.handle('get-update-status', () => checkForUIUpdates())
@@ -1338,8 +1339,7 @@ function startWatchers() {
             if (!state.overlayView) continue
             // If the overlay isn't fully shown, position a small region for the toast
             const winBounds = state.win.contentView.getBounds()
-            const cur = state.overlayView.getBounds()
-            if (cur.width < winBounds.width) {
+            if (!state.overlayVisible) {
               const toastW = 250, toastH = 64
               state.overlayView.setBounds({
                 x: winBounds.width - toastW,
@@ -1399,12 +1399,7 @@ app.whenReady().then(() => {
           accelerator: 'CmdOrCtrl+,',
           click: () => {
             const state = focusedState()
-            if (state?.overlayView) {
-              fitOverlay(state)
-              state.overlayView.webContents.focus()
-              state.win.setWindowButtonPosition({ x: 12, y: 12 })
-              state.overlayView.webContents.send('show-settings')
-            }
+            if (state) setOverlayVisibility(state, true, 'settings')
           },
         },
       ],

@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('browser', {
   clearHistory: ()  => ipcRenderer.invoke('clear-history'),
 
   setOverlayVisible: (v) => ipcRenderer.invoke('set-overlay-visible', v),
+  setLockGate: (active) => ipcRenderer.invoke('set-lock-gate', active),
   getOverlayState:   ()  => ipcRenderer.invoke('get-overlay-state'),
   onToggleOverlay: (cb) => { ipcRenderer.removeAllListeners('toggle-overlay'); ipcRenderer.on('toggle-overlay', cb) },
   onShowOverlay:   (cb) => { ipcRenderer.removeAllListeners('show-overlay'); ipcRenderer.on('show-overlay', cb) },
@@ -64,11 +65,11 @@ contextBridge.exposeInMainWorld('browser', {
   onToast:         (cb) => { ipcRenderer.removeAllListeners('show-toast'); ipcRenderer.on('show-toast', (_e, msg) => cb(msg)) },
   onShowSettings:  (cb) => { ipcRenderer.removeAllListeners('show-settings'); ipcRenderer.on('show-settings', cb) },
   onSourceChanged: (cb) => { ipcRenderer.removeAllListeners('source-changed'); ipcRenderer.on('source-changed', cb) },
-  onRestoreView:   (cb) => { ipcRenderer.removeAllListeners('restore-view'); ipcRenderer.on('restore-view', (_e, view) => cb(view)) },
   reloadUI:        (restoreView) => ipcRenderer.invoke('reload-ui', restoreView),
 
   getSettings:     ()    => ipcRenderer.invoke('get-settings'),
   saveSettings:    (s)   => ipcRenderer.invoke('save-settings', s),
+  setWindowSize:   (w, h) => ipcRenderer.invoke('set-window-size', w, h),
   getUpdateStatus: ()    => ipcRenderer.invoke('get-update-status'),
   prepareUpdate:   ()    => ipcRenderer.invoke('prepare-update'),
   finalizeUpdate:  ()    => ipcRenderer.invoke('finalize-update'),
@@ -88,7 +89,11 @@ contextBridge.exposeInMainWorld('browser', {
   downloadAppUpdate:  () => ipcRenderer.invoke('download-app-update'),
   installAppUpdate:   () => ipcRenderer.invoke('install-app-update'),
   getAppUpdateState:  () => ipcRenderer.invoke('get-app-update-state'),
-  onAppUpdateState:   (cb) => { ipcRenderer.removeAllListeners('app-update-state'); ipcRenderer.on('app-update-state', (_e, s) => cb(s)) },
+  onAppUpdateState: (cb) => {
+    const listener = (_e, state) => cb(state)
+    ipcRenderer.on('app-update-state', listener)
+    return () => { ipcRenderer.removeListener('app-update-state', listener) }
+  },
   getAppVersion:      () => ipcRenderer.invoke('get-app-version'),
   isDevMode:          () => ipcRenderer.invoke('is-dev-mode'),
 

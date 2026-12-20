@@ -1,17 +1,39 @@
 import { html, useState, useEffect } from './lib/preact.js'
 
+function Setting({ title, hint, children }) {
+  return html`
+    <div class="settings-field">
+      <div>
+        <h3 class="settings-label">${title}</h3>
+        <p class="settings-hint">${hint}</p>
+      </div>
+      <div class="settings-actions">${children}</div>
+    </div>
+  `
+}
+
 export function SettingsView({ onBack }) {
   const [settings, setSettings] = useState(null)
   const [uiPaths, setUIPaths] = useState(null)
-  const [updateStatus, setUpdateStatus] = useState(null)
+  const [liveUIStatus, setUpdateStatus] = useState(null)
   const [siteRules, setSiteRules] = useState(null)
-  const [isDefault, setIsDefault] = useState(null)
+  const [liveDefault, setIsDefault] = useState(null)
   const [historyCount, setHistoryCount] = useState(null)
   const [message, setMessage] = useState('')
   // { status: 'idle' | 'available' | 'downloading' | 'ready' | 'error', version?, percent?, error? }
-  const [appUpdate, setAppUpdate] = useState({ status: 'idle' })
+  const [liveUpdate, setAppUpdate] = useState({ status: 'idle' })
   const [appVersion, setAppVersion] = useState('')
   const [devMode, setDevMode] = useState(false)
+  const [preview, setPreview] = useState({})
+  const appUpdate = preview.appUpdate ?? liveUpdate
+  const pending = preview.pending ?? liveUIStatus?.pending
+  const isDefault = preview.isDefault ?? liveDefault
+
+  // editingSize: index of preset being edited, or 'new' for an unsaved add row, or null
+  const [editingSize, setEditingSize] = useState(null)
+  const [sizeDraft, setSizeDraft] = useState({ name: '', width: '', height: '' })
+  const [lockDraft, setLockDraft] = useState('')
+  const [lockSaved, setLockSaved] = useState(false)
 
   function refresh() {
     window.browser.getSettings().then(setSettings)
@@ -30,8 +52,19 @@ export function SettingsView({ onBack }) {
 
   useEffect(() => {
     refresh()
-    window.browser.onAppUpdateState(setAppUpdate)
+    return window.browser.onAppUpdateState(setAppUpdate)
   }, [])
+
+  // Keep the password draft in sync with whatever's saved.
+  useEffect(() => { setLockDraft(settings?.lock_password || '') }, [settings?.lock_password])
+
+  const saveLockPassword = async () => {
+    const updated = { ...settings, lock_password: lockDraft }
+    await window.browser.saveSettings(updated)
+    setSettings(updated)
+    setLockSaved(true)
+    setTimeout(() => setLockSaved(false), 1500)
+  }
 
   const resetToDefault = async () => {
     const result = await window.browser.resetUI()
@@ -51,12 +84,74 @@ export function SettingsView({ onBack }) {
     setSiteRules(updated)
   }
 
+  const applyWindowSize = (preset) => {
+    window.browser.setWindowSize(preset.width, preset.height)
+  }
+
+  const startEditSize = (i) => {
+    const preset = settings.window_sizes[i]
+    setSizeDraft({ name: preset.name || '', width: String(preset.width), height: String(preset.height) })
+    setEditingSize(i)
+  }
+
+  const startAddSize = () => {
+    setSizeDraft({ name: '', width: '', height: '' })
+    setEditingSize('new')
+  }
+
+  const cancelEditSize = () => {
+    setEditingSize(null)
+    setSizeDraft({ name: '', width: '', height: '' })
+  }
+
+  const saveEditSize = async () => {
+    const name = sizeDraft.name.trim()
+    const width = Math.round(Number(sizeDraft.width))
+    const height = Math.round(Number(sizeDraft.height))
+    const list = [...(settings.window_sizes || [])]
+    const entry = { name, width, height }
+    if (editingSize === 'new') list.push(entry)
+    else list[editingSize] = entry
+    const updated = { ...settings, window_sizes: list }
+    await window.browser.saveSettings(updated)
+    setSettings(updated)
+    cancelEditSize()
+  }
+
+  const deleteSize = async (i) => {
+    const list = (settings.window_sizes || []).filter((_, j) => j !== i)
+    const updated = { ...settings, window_sizes: list }
+    await window.browser.saveSettings(updated)
+    setSettings(updated)
+    if (editingSize === i) cancelEditSize()
+    else if (typeof editingSize === 'number' && editingSize > i) setEditingSize(editingSize - 1)
+  }
+
   if (!settings || !uiPaths) return html`<div class="settings-view"><div class="settings-loading">Loading...</div></div>`
+
+  const sizeEditor = editingSize !== null && html`
+    <li>
+      <form class="rule-item editing" onSubmit=${e => { e.preventDefault(); saveEditSize() }}
+        onKeyDown=${e => { if (e.key === 'Escape') cancelEditSize() }}>
+        <input class="size-input size-input-name" placeholder="Name" aria-label="Preset name"
+          required pattern=".*\\S.*" autofocus value=${sizeDraft.name}
+          onInput=${e => setSizeDraft({ ...sizeDraft, name: e.target.value })} />
+        <input class="size-input size-input-dim" type="number" placeholder="W" aria-label="Width"
+          required min="414" max="8192" value=${sizeDraft.width}
+          onInput=${e => setSizeDraft({ ...sizeDraft, width: e.target.value })} />
+        <span class="size-times">×</span>
+        <input class="size-input size-input-dim" type="number" placeholder="H" aria-label="Height"
+          required min="200" max="8192" value=${sizeDraft.height}
+          onInput=${e => setSizeDraft({ ...sizeDraft, height: e.target.value })} />
+        <button class="settings-btn size-action" type="submit">Save</button>
+        <button class="settings-btn size-action" type="button" onClick=${cancelEditSize}>Cancel</button>
+      </form>
+    </li>
+  `
 
   return html`
     <div class="settings-view">
       <div class="settings-header">
-        <span class="settings-title">Settings</span>
         <button class="settings-close" onClick=${onBack} aria-label="Close">
           <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
             <path d="M6.28 5.22a.75.75 0 0 0-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 1 0 1.06 1.06L10 11.06l3.72 3.72a.75.75 0 1 0 1.06-1.06L11.06 10l3.72-3.72a.75.75 0 0 0-1.06-1.06L10 8.94 6.28 5.22Z" />
@@ -65,6 +160,8 @@ export function SettingsView({ onBack }) {
       </div>
 
       <div class="settings-body">
+        <h1>Settings</h1>
+        <p class="settings-subtitle">Manage your browsing preferences and customize General Browser.</p>
 
         ${appUpdate.status !== 'idle' && appUpdate.status !== 'error' && html`
           <div class="settings-update-banner">
@@ -72,7 +169,7 @@ export function SettingsView({ onBack }) {
               ? `v${appUpdate.version} ready to install`
               : `v${appUpdate.version || ''} is available`}</span>
             ${appUpdate.status === 'ready'
-              ? html`<button class="settings-btn settings-btn-primary" onClick=${async () => {
+              ? html`<button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
                   const r = await window.browser.installAppUpdate()
                   if (r && !r.success) setAppUpdate({ status: 'error', error: r.error })
                 }}>Restart to Update</button>`
@@ -80,7 +177,7 @@ export function SettingsView({ onBack }) {
                 ? html`<button class="settings-btn" disabled>${appUpdate.percent
                     ? `Downloading ${Math.round(appUpdate.percent)}%`
                     : 'Downloading...'}</button>`
-                : html`<button class="settings-btn settings-btn-primary" onClick=${async () => {
+                : html`<button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
                     const result = await window.browser.downloadAppUpdate()
                     if (!result.success) setAppUpdate({ status: 'error', error: result.error })
                   }}>Update</button>`
@@ -90,7 +187,7 @@ export function SettingsView({ onBack }) {
         ${appUpdate.status === 'error' && html`
           <div class="settings-update-banner">
             <span class="settings-update-text">Update failed</span>
-            <button class="settings-btn settings-btn-primary" onClick=${async () => {
+            <button class="settings-btn" disabled=${!!preview.appUpdate} onClick=${async () => {
               setAppUpdate({ status: 'idle' })
               const r = await window.browser.checkForAppUpdate()
               if (r.available) setAppUpdate({ status: 'available', version: r.version })
@@ -99,10 +196,10 @@ export function SettingsView({ onBack }) {
           ${appUpdate.error && html`<p class="settings-hint settings-update-hint">${appUpdate.error}</p>`}
         `}
 
-        ${updateStatus?.pending && html`
+        ${pending && html`
           <div class="settings-update-banner">
             <span class="settings-update-text">UI Update Available</span>
-            <button class="settings-btn settings-btn-primary" onClick=${async () => {
+            <button class="settings-btn" disabled=${preview.pending !== undefined} onClick=${async () => {
               await window.browser.prepareUpdate()
               window.browser.openPath(uiPaths.dataDir)
             }}>Open</button>
@@ -110,185 +207,173 @@ export function SettingsView({ onBack }) {
           <p class="settings-hint settings-update-hint">The built-in UI has changed upstream. Open <code>~/.general-browser</code> in Claude Code, Codex, or your agent of choice and ask it to merge the update.</p>
         `}
 
-        ${(appUpdate.status !== 'idle' || updateStatus?.pending) && html`
-          <hr class="settings-divider" />
-        `}
+        <h2>General</h2>
+        <${Setting} title="Appearance" hint="Choose a color mode for the browser interface.">
+          <select aria-label="Appearance" value=${settings.color_mode || 'system'}
+            onChange=${async e => {
+              const updated = { ...settings, color_mode: e.target.value }
+              await window.browser.saveSettings(updated)
+              setSettings(updated)
+            }}>
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        <//>
+        <${Setting} title="Default browser" hint=${isDefault
+          ? 'Links from other apps open in General Browser.'
+          : 'Open links from other apps in General Browser.'
+        }>
+          ${isDefault
+            ? html`<button class="settings-btn" disabled>Default</button>`
+            : html`<button class="settings-btn" disabled=${preview.isDefault !== undefined} onClick=${async () => {
+                await window.browser.setDefaultBrowser()
+                setTimeout(() => window.browser.isDefaultBrowser().then(setIsDefault), 1000)
+              }}>Set as default</button>`
+          }
+        <//>
 
-        <div class="settings-field">
-          <label class="settings-label">Appearance</label>
-          <p class="settings-hint">Choose a color mode for the interface.</p>
-          <div class="settings-segmented">
-            ${['system', 'light', 'dark'].map(mode => html`
-              <button
-                class="settings-segment ${(settings.color_mode || 'system') === mode ? 'active' : ''}"
-                onClick=${async () => {
-                  const updated = { ...settings, color_mode: mode }
-                  await window.browser.saveSettings(updated)
-                  setSettings(updated)
-                }}
-              >${mode}</button>
-            `)}
-          </div>
-        </div>
+        <h2>Privacy</h2>
+        <${Setting} title="Site lock" hint=${html`Set a password to lock sites from the address bar. The password is stored in plain text in <code>settings.yml</code>, so use it only for casual privacy.`}>
+          <input
+            class="lock-password-input"
+            type="password" aria-label="Site lock password"
+            placeholder="No password set"
+            value=${lockDraft}
+            onInput=${e => setLockDraft(e.target.value)}
+            onKeyDown=${e => { if (e.key === 'Enter') saveLockPassword() }}
+          />
+          <button
+            class="settings-btn"
+            onClick=${saveLockPassword}
+            disabled=${lockDraft === (settings.lock_password || '')}
+          >Save</button>
+        <//>
+        ${lockSaved && html`<div class="settings-message">Password saved.</div>`}
+        <${Setting} title="Browsing history" hint=${historyCount === 0
+          ? 'No browsing history.'
+          : historyCount === 1
+            ? '1 saved entry.'
+            : `${historyCount ?? '—'} saved entries.`
+        }>
+          <button
+            class="settings-btn"
+            disabled=${!historyCount}
+            onClick=${async () => {
+              await window.browser.clearHistory()
+              setHistoryCount(0)
+            }}
+          >Clear history</button>
+        <//>
 
-        <hr class="settings-divider" />
-
-        <div class="settings-field">
-          <label class="settings-label">UI Source</label>
-          <p class="settings-hint">${uiPaths.isDev
-            ? 'Dev mode: the app is reading the UI from this repo. Edits to the repo render live.'
-            : 'The app reads its overlay UI from this directory. Edit the files directly, or open the folder in Claude Code and tell it what you want to change.'
-          }</p>
-
-          <div class="settings-value">${uiPaths.active}</div>
-
-          <div class="settings-actions">
-            <button class="settings-btn settings-btn-primary" onClick=${() => window.browser.openPath(uiPaths.active)}>Open</button>
-            ${!uiPaths.isDev && html`
-              <button class="settings-btn" onClick=${resetToDefault}>Reset to Default</button>
-            `}
-          </div>
-        </div>
-
-        ${message && html`<div class="settings-message">${message}</div>`}
-
-        <hr class="settings-divider" />
-
-        <div class="settings-field">
-          <label class="settings-label">Default Browser</label>
-          <p class="settings-hint">${isDefault
-            ? 'This is your default browser. Links from other apps will open here.'
-            : 'Set as default to open links from other apps in this browser.'
-          }</p>
-          <div class="settings-actions">
-            ${isDefault
-              ? html`<button class="settings-btn" disabled>Default</button>`
-              : html`<button class="settings-btn settings-btn-primary" onClick=${async () => {
-                  await window.browser.setDefaultBrowser()
-                  setTimeout(() => window.browser.isDefaultBrowser().then(setIsDefault), 1000)
-                }}>Set as Default</button>`
-            }
-          </div>
-        </div>
-
-        <hr class="settings-divider" />
-
-        <div class="settings-field">
-          <label class="settings-label">History</label>
-          <p class="settings-hint">${historyCount === 0
-            ? 'No browsing history.'
-            : historyCount === 1
-              ? '1 entry saved to history.json.'
-              : `${historyCount ?? '—'} entries saved to history.json.`
-          }</p>
-          <div class="settings-actions">
-            <button
-              class="settings-btn"
-              disabled=${!historyCount}
-              onClick=${async () => {
-                await window.browser.clearHistory()
-                setHistoryCount(0)
-              }}
-            >Clear History</button>
-          </div>
-        </div>
-
-        <hr class="settings-divider" />
-
-        <div class="settings-field">
-          <label class="settings-label">Site Rules</label>
-          <p class="settings-hint">Custom CSS and JS injected into sites by URL pattern.</p>
-
-          ${siteRules?.rules?.length > 0
-            ? html`
-              <ul class="rules-list">
-                ${siteRules.rules.map((rule, i) => html`
-                  <li class="rule-item ${rule.enabled ? '' : 'disabled'}" onClick=${() => {
-                    const file = (rule.css?.[0] || rule.js?.[0])
-                    if (file) window.browser.openSiteRuleDir(file)
-                  }}>
+        <h2>Window size</h2>
+        <${Setting} title="Presets" hint="Select a preset to resize this window.">
+          <button class="settings-btn" onClick=${startAddSize} disabled=${editingSize === 'new'}>Add preset</button>
+        <//>
+        ${(settings.window_sizes?.length > 0 || editingSize === 'new')
+          ? html`
+            <ul class="rules-list">
+              ${(settings.window_sizes || []).map((preset, i) => editingSize === i
+                ? sizeEditor
+                : html`
+                  <li class="rule-item" onClick=${() => applyWindowSize(preset)}>
                     <span class="rule-info">
-                      <span class="rule-name">${rule.name}</span>
-                      <span class="rule-matches">${rule.matches.join(', ')}</span>
+                      <span class="rule-name">${preset.name}</span>
+                      <span class="rule-matches">${preset.width} × ${preset.height}</span>
                     </span>
-                    <button class="rule-check ${rule.enabled ? 'checked' : ''}" onClick=${e => { e.stopPropagation(); toggleRule(i) }} aria-label="Toggle rule">
-                      ${rule.enabled && html`
-                        <svg width="12" height="12" viewBox="0 0 20 20" fill="currentColor">
-                          <path fill-rule="evenodd" d="M16.704 4.153a.75.75 0 0 1 .143 1.052l-8 10.5a.75.75 0 0 1-1.127.075l-4.5-4.5a.75.75 0 0 1 1.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 0 1 1.05-.143Z" clip-rule="evenodd" />
-                        </svg>
-                      `}
+                    <button class="size-icon-btn" onClick=${e => { e.stopPropagation(); startEditSize(i) }} aria-label=${`Edit ${preset.name}`}>
+                      <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
+                        <path d="m2.695 14.762-1.262 3.155a.5.5 0 0 0 .65.65l3.155-1.262a4 4 0 0 0 1.343-.886L17.5 5.501a2.121 2.121 0 0 0-3-3L3.58 13.419a4 4 0 0 0-.885 1.343Z" />
+                      </svg>
+                    </button>
+                    <button class="size-icon-btn" onClick=${e => { e.stopPropagation(); deleteSize(i) }} aria-label=${`Delete ${preset.name}`}>
+                      <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
+                        <path fill-rule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.52.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 4.193V3.75A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4Z" clip-rule="evenodd" />
+                      </svg>
                     </button>
                   </li>
-                `)}
-              </ul>
-            `
-            : html`<div class="settings-value-default">No site rules configured</div>`
-          }
+                `
+              )}
+              ${editingSize === 'new' && sizeEditor}
+            </ul>
+          `
+          : html`<div class="settings-value-default">No window size presets</div>`
+        }
 
-          <div class="settings-actions">
-            <button class="settings-btn settings-btn-primary" onClick=${() => window.browser.openSitesDir()}>Open Sites Folder</button>
-            <button class="settings-btn settings-btn-primary" onClick=${() => window.browser.openSitesConfig()}>Edit Config</button>
-          </div>
-        </div>
+        <h2>Site rules</h2>
+        <${Setting} title="Custom styles and scripts" hint="Apply CSS and JavaScript to matching sites. Select a rule to open its folder.">
+          <button class="settings-btn" onClick=${() => window.browser.openSitesDir()}>Open folder</button>
+          <button class="settings-btn" onClick=${() => window.browser.openSitesConfig()}>Edit config</button>
+        <//>
+        ${siteRules?.rules?.length > 0
+          ? html`
+            <ul class="rules-list">
+              ${siteRules.rules.map((rule, i) => html`
+                <li class="rule-item ${rule.enabled ? '' : 'disabled'}" onClick=${() => {
+                  const file = (rule.css?.[0] || rule.js?.[0])
+                  if (file) window.browser.openSiteRuleDir(file)
+                }}>
+                  <span class="rule-info">
+                    <span class="rule-name">${rule.name}</span>
+                    <span class="rule-matches">${rule.matches.join(', ')}</span>
+                  </span>
+                  <button class="settings-switch" role="switch" aria-checked=${!!rule.enabled}
+                    aria-label=${rule.name} onClick=${e => { e.stopPropagation(); toggleRule(i) }} />
+                </li>
+              `)}
+            </ul>
+          `
+          : html`<div class="settings-value-default">No site rules configured</div>`
+        }
+
+        <h2>Interface</h2>
+        <${Setting} title="UI source" hint=${html`
+          ${uiPaths.isDev ? 'Edits to this folder appear live in development.' : 'Edit the files in this folder to customize the browser overlay.'}
+          <code class="settings-value">${uiPaths.active}</code>
+        `}>
+          <button class="settings-btn" onClick=${() => window.browser.openPath(uiPaths.active)}>Open</button>
+          ${!uiPaths.isDev && html`
+            <button class="settings-btn" onClick=${resetToDefault}>Reset to default</button>
+          `}
+        <//>
+        ${message && html`<div class="settings-message">${message}</div>`}
 
         ${devMode && html`
-          <hr class="settings-divider" />
-
-          <div class="settings-field dev-tools">
-            <label class="settings-label">Dev Tools</label>
-            <p class="settings-hint">Preview UI states. These overrides are local to this session.</p>
+          <h2>Developer tools</h2>
+          <div class="dev-tools">
+            <p class="settings-hint">Preview changes until you close Settings.</p>
 
             <div class="dev-tools-group">
-              <span class="dev-tools-label">App Update Banner</span>
-              <div class="settings-segmented">
-                ${[
-                  ['Hidden', () => setAppUpdate(null)],
-                  ['Available', () => setAppUpdate({ available: true, version: '1.0.0' })],
-                  ['Downloading', () => setAppUpdate({ available: true, version: '1.0.0', downloading: true })],
-                  ['Ready', () => setAppUpdate({ available: true, version: '1.0.0', ready: true })],
-                ].map(([label, action]) => html`
-                  <button class="settings-segment ${
-                    label === 'Hidden' && !appUpdate?.available ? 'active' :
-                    label === 'Available' && appUpdate?.available && !appUpdate?.downloading && !appUpdate?.ready ? 'active' :
-                    label === 'Downloading' && appUpdate?.downloading ? 'active' :
-                    label === 'Ready' && appUpdate?.ready ? 'active' : ''
-                  }" onClick=${action}>${label}</button>
-                `)}
+              <label class="dev-tools-label" for="preview-banner">App update banner</label>
+              <div class="settings-actions">
+                <select id="preview-banner" value=${appUpdate.status} onChange=${e => {
+                  const status = e.target.value
+                  setPreview({ ...preview, appUpdate: { status, version: '1.0.0', percent: 50 } })
+                }}>
+                  <option value="idle">Hidden</option>
+                  <option value="available">Available</option>
+                  <option value="downloading">Downloading</option>
+                  <option value="ready">Ready</option>
+                  <option value="error">Failed</option>
+                </select>
               </div>
             </div>
 
             <div class="dev-tools-group">
-              <span class="dev-tools-label">UI Update Status</span>
-              <div class="settings-segmented">
-                ${[
-                  ['None', () => setUpdateStatus({ pending: false })],
-                  ['Pending', () => setUpdateStatus({ pending: true })],
-                ].map(([label, action]) => html`
-                  <button class="settings-segment ${
-                    label === 'None' && !updateStatus?.pending ? 'active' :
-                    label === 'Pending' && updateStatus?.pending ? 'active' : ''
-                  }" onClick=${action}>${label}</button>
-                `)}
-              </div>
+              <label class="dev-tools-label" for="preview-pending">UI update pending</label>
+              <button id="preview-pending" class="settings-switch" role="switch" aria-checked=${!!pending}
+                onClick=${() => setPreview({ ...preview, pending: !pending })} />
             </div>
 
             <div class="dev-tools-group">
-              <span class="dev-tools-label">Default Browser</span>
-              <div class="settings-segmented">
-                ${[
-                  ['Yes', () => setIsDefault(true)],
-                  ['No', () => setIsDefault(false)],
-                ].map(([label, action]) => html`
-                  <button class="settings-segment ${
-                    label === 'Yes' && isDefault ? 'active' :
-                    label === 'No' && !isDefault ? 'active' : ''
-                  }" onClick=${action}>${label}</button>
-                `)}
-              </div>
+              <label class="dev-tools-label" for="preview-default">Default browser</label>
+              <button id="preview-default" class="settings-switch" role="switch" aria-checked=${!!isDefault}
+                onClick=${() => setPreview({ ...preview, isDefault: !isDefault })} />
             </div>
           </div>
         `}
 
+        <h2>About</h2>
         <details class="settings-details">
           <summary class="settings-details-summary">How to install updates</summary>
           <div class="settings-details-body">

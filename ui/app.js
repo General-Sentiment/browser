@@ -3,6 +3,24 @@ import { SettingsView } from './settings.js'
 import { Toast } from './components/toast.js'
 import { Suggestions } from './components/suggestions.js'
 import { SettingsGear } from './components/settings-gear.js'
+import { LockButton, LockGlyph } from './components/lock-icon.js'
+
+// Reduce a URL or typed address to the domain we lock against: the last two
+// labels of the hostname (so a lock on "example.com" also covers
+// "mail.example.com"). Returns null for searches, single-label hosts, and
+// anything that isn't host-shaped — those can't be locked.
+function domainKey(input) {
+  if (!input) return null
+  let s = String(input).trim().toLowerCase()
+  if (!s || s.includes(' ')) return null
+  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//, '')   // strip scheme
+  s = s.split(/[/?#]/)[0]                          // host portion only
+  s = s.split('@').pop().split(':')[0]             // drop userinfo / port
+  if (!s || !/^[a-z0-9.-]+$/.test(s)) return null
+  const labels = s.split('.').filter(Boolean)
+  if (labels.length < 2) return null
+  return labels.slice(-2).join('.')
+}
 
 function App() {
   const [visible, setVisible] = useState(false)
@@ -24,21 +42,64 @@ function App() {
   const inputRef = useRef(null)
   const listRef = useRef(null)
 
+  // Locked domains live in locks.json (via window.browser.data) so the
+  // address-bar toggle and the settings password editor never clobber each
+  // other. The unlock password lives in settings.yml as lock_password.
+  const [locks, _setLocks] = useState([])
+  const locksRef = useRef([])
+  const setLocks = (v) => { locksRef.current = v; _setLocks(v) }
+  // gate: { domain, url } while a password prompt is showing. url is the
+  // pending navigation target (null when triggered by the lock icon).
+  const [gate, _setGate] = useState(null)
+  const gateRef = useRef(null)
+  // Mirror the gate to main so its Escape shortcut defers to us (cancel the
+  // gate, restore the address bar) instead of hiding the overlay on URL pages.
+  const setGate = (v) => { gateRef.current = v; _setGate(v); window.browser.setLockGate(!!v) }
+  const [gatePassword, setGatePassword] = useState('')
+  const [gateError, setGateError] = useState(false)
+  const gateInputRef = useRef(null)
+
   function openOverlay() {
     setView('main')
     setSelectedIdx(-1)
-    window.browser.getHistory().then(setHistory)
+    setGate(null)
+    setGatePassword('')
+    setGateError(false)
     setQuery(currentUrlRef.current)
   }
 
+  const persistLocks = useCallback((next) => {
+    setLocks(next)
+    window.browser.data.writeJSON('locks.json', next)
+  }, [])
+
+  const openGate = useCallback((domain, url) => {
+    setGatePassword('')
+    setGateError(false)
+    setGate({ domain, url })
+    setTimeout(() => gateInputRef.current && gateInputRef.current.focus(), 30)
+  }, [])
+
+  const cancelGate = useCallback(() => {
+    setGate(null)
+    setGatePassword('')
+    setGateError(false)
+    setTimeout(() => { if (inputRef.current) { inputRef.current.focus(); inputRef.current.select() } }, 30)
+  }, [])
+
   useEffect(() => {
     window.browser.onToggleOverlay(() => {
+      // During a password gate, keep the overlay up and just refocus the
+      // prompt rather than toggling the address bar underneath it.
+      if (gateRef.current) {
+        setTimeout(() => gateInputRef.current && gateInputRef.current.focus(), 10)
+        return
+      }
       setVisible(v => {
         if (v) {
           // If in settings, go back to main and focus input
           if (viewRef.current === 'settings') {
             setView('main')
-            setTimeout(() => { if (inputRef.current) { inputRef.current.focus(); inputRef.current.select() } }, 10)
             return v
           }
           // If input isn't focused, focus it instead of closing
@@ -53,16 +114,13 @@ function App() {
           return false
         }
         window.browser.setOverlayVisible(true)
-        openOverlay()
-        return true
+        return v
       })
     })
     window.browser.onShowOverlay(() => {
       setBlankTab(!currentUrlRef.current)
       setVisible(true)
-      setView('main')
       openOverlay()
-      setTimeout(() => { if (inputRef.current) { inputRef.current.focus(); inputRef.current.select() } }, 50)
     })
     window.browser.onHideOverlay(() => {
       setBlankTab(false)
@@ -74,8 +132,8 @@ function App() {
     })
     window.browser.onShowSettings(() => {
       setVisible(true)
+      if (gateRef.current) cancelGate()
       setView('settings')
-      window.browser.setOverlayVisible(true)
     })
     window.browser.onToast((msg) => {
       setToast(null)
@@ -93,28 +151,19 @@ function App() {
       })
       clearTimeout(toastTimer.current)
     })
-    window.browser.onRestoreView((v) => {
-      if (v === 'settings') {
-        setVisible(true)
-        setView('settings')
-        window.browser.setOverlayVisible(true)
-      }
-    })
-
-    // Pull the initial overlay state. The main side fires a 'show-overlay'
-    // push after did-finish-load, but useEffect can register the listener
-    // after that push lands, leaving the overlay invisible on a blank-tab
-    // window (most visible on Cmd+N). Pulling once closes the race.
     window.browser.getOverlayState().then(s => {
       if (!s) return
       setCurrentUrl(s.url || '')
-      if (s.blankTab) {
-        setBlankTab(true)
+      setBlankTab(s.blankTab)
+      if (s.visible || s.blankTab) {
         setVisible(true)
-        setView('main')
-        openOverlay()
-        setTimeout(() => { if (inputRef.current) { inputRef.current.focus(); inputRef.current.select() } }, 50)
+        if (s.view === 'settings') setView('settings')
+        else openOverlay()
       }
+    })
+
+    window.browser.data.readJSON('locks.json').then(r => {
+      if (r.ok && Array.isArray(r.data)) setLocks(r.data)
     })
   }, [])
 
@@ -124,8 +173,14 @@ function App() {
     // with a loaded URL page falls back to the page on Escape; blank tabs
     // have nothing to fall back to so we leave the overlay alone.
     const handler = (e) => {
-      if (e.key !== 'Escape') return
+      if (e.isComposing || e.key !== 'Escape') return
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+      if (gateRef.current) {
+        e.preventDefault()
+        e.stopPropagation()
+        cancelGate()
+        return
+      }
       if (blankTabRef.current) return
       if (!currentUrlRef.current) return
       e.preventDefault()
@@ -138,10 +193,12 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (visible && inputRef.current) {
-      setTimeout(() => { inputRef.current.focus(); inputRef.current.select() }, 10)
-    }
-  }, [visible])
+    if (!visible || view !== 'main') return
+    const input = inputRef.current
+    input?.focus()
+    input?.select()
+    window.browser.getHistory().then(setHistory)
+  }, [visible, view])
 
   const hideOverlay = useCallback(() => {
     if (blankTab) return
@@ -150,11 +207,18 @@ function App() {
   }, [blankTab])
 
   const dismissAndNavigate = useCallback((url) => {
+    // Locked domain: don't load the page. Show the password gate instead;
+    // a correct password unlocks the domain and then navigates.
+    const d = domainKey(url)
+    if (d && locksRef.current.includes(d)) {
+      openGate(d, url)
+      return
+    }
     setBlankTab(false)
     window.browser.navigate(url)
     setVisible(false)
     window.browser.setOverlayVisible(false)
-  }, [])
+  }, [openGate])
 
   const domainMatch = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -185,7 +249,7 @@ function App() {
     const items = q
       ? history.filter(h =>
           h.url.toLowerCase().includes(q.toLowerCase()) ||
-          h.title.toLowerCase().includes(q.toLowerCase())
+          h.title?.toLowerCase().includes(q.toLowerCase())
         ).slice(0, 8)
       : []
     if (domainMatch) {
@@ -203,21 +267,14 @@ function App() {
     } else {
       setSelectedIdx(-1)
     }
-  }, [domainMatch, filteredHistory.length])
+  }, [query, domainMatch, filteredHistory.length])
 
   useEffect(() => {
     if (!listRef.current) return
     if (selectedIdx < 0) {
-      listRef.current.scrollTop = listRef.current.scrollHeight
+      listRef.current.scrollTop = 0
     } else {
-      const el = listRef.current.children[selectedIdx]
-      if (el) {
-        el.scrollIntoView({ block: 'nearest' })
-        // Ensure top padding is visible when at the top-most item
-        if (selectedIdx === filteredHistory.length - 1) {
-          listRef.current.scrollTop = 0
-        }
-      }
+      listRef.current.children[selectedIdx]?.scrollIntoView({ block: 'nearest' })
     }
   }, [selectedIdx, filteredHistory.length])
 
@@ -226,12 +283,53 @@ function App() {
     dismissAndNavigate(query.trim())
   }, [query, dismissAndNavigate])
 
+  // The domain the lock icon acts on: whatever's in the bar, falling back to
+  // the current page. null (icon hidden) for searches and non-host input.
+  const activeDomain = useMemo(
+    () => domainKey(query) || domainKey(currentUrl),
+    [query, currentUrl]
+  )
+  const isLocked = activeDomain ? locks.includes(activeDomain) : false
+
+  const toggleLock = useCallback(() => {
+    if (!activeDomain) return
+    if (locksRef.current.includes(activeDomain)) {
+      // Locked → unlocking requires the password.
+      openGate(activeDomain, null)
+    } else {
+      persistLocks([...locksRef.current, activeDomain])
+    }
+  }, [activeDomain, openGate, persistLocks])
+
+  const submitGate = useCallback(async () => {
+    const g = gateRef.current
+    if (!g) return
+    const s = await window.browser.getSettings()
+    if (gateRef.current !== g) return
+    const expected = (s && s.lock_password) || ''
+    if (gatePassword === expected) {
+      persistLocks(locksRef.current.filter(x => x !== g.domain))
+      setGate(null)
+      setGatePassword('')
+      setGateError(false)
+      if (g.url) {
+        setBlankTab(false)
+        window.browser.navigate(g.url)
+        setVisible(false)
+        window.browser.setOverlayVisible(false)
+      } else {
+        setTimeout(() => { if (inputRef.current) { inputRef.current.focus(); inputRef.current.select() } }, 30)
+      }
+    } else {
+      setGateError(true)
+      setGatePassword('')
+      setTimeout(() => gateInputRef.current && gateInputRef.current.focus(), 30)
+    }
+  }, [gatePassword, persistLocks])
+
   const onKeyDown = useCallback((e) => {
-    if (e.key === 'Escape') {
-      if (blankTab) return
-      setVisible(false)
-      window.browser.setOverlayVisible(false)
-    } else if (e.key === 'ArrowUp') {
+    if (e.isComposing) return
+    if (e.key === 'ArrowUp') {
       e.preventDefault()
       setSelectedIdx(i => Math.min(i + 1, filteredHistory.length - 1))
     } else if (e.key === 'ArrowDown') {
@@ -254,7 +352,7 @@ function App() {
         submit()
       }
     }
-  }, [filteredHistory, selectedIdx, query, submit, blankTab, dismissAndNavigate])
+  }, [filteredHistory, selectedIdx, query, submit, dismissAndNavigate])
 
   return html`
     <${Toast} message=${toast} onClick=${toastAction} />
@@ -269,30 +367,62 @@ function App() {
               <${SettingsGear} onClick=${() => setView('settings')} />
 
               <div class="overlay-bottom">
-                <div class="overlay-input-wrap">
-                  <${Suggestions}
-                    items=${filteredHistory}
-                    selectedIdx=${selectedIdx}
-                    onSelect=${(h) => dismissAndNavigate(h.url)}
-                    onHover=${(i) => setSelectedIdx(i)}
-                    listRef=${listRef}
-                  />
-                  <input
-                    ref=${inputRef}
-                    class="url-input"
-                    type="text"
-                    placeholder="Search or enter a URL..."
-                    value=${query}
-                    onInput=${e => { setQuery(e.target.value) }}
-                    onKeyDown=${onKeyDown}
-                    role="combobox"
-                    aria-expanded=${filteredHistory.length > 0}
-                    aria-controls="suggestions-list"
-                    aria-activedescendant=${selectedIdx >= 0 ? `suggestion-${selectedIdx}` : undefined}
-                    aria-autocomplete="list"
-                    aria-label="Search or enter URL"
-                  />
-                </div>
+                ${gate
+                  ? html`
+                    <div class="lock-gate ${gateError ? 'error' : ''}">
+                      <div class="lock-gate-label">
+                        <${LockGlyph} locked=${true} size=${16} />
+                        <span><strong>${gate.domain}</strong> is locked</span>
+                      </div>
+                      <div class="overlay-input-wrap">
+                        <input
+                          ref=${gateInputRef}
+                          class="url-input"
+                          type="password"
+                          placeholder="Enter password to unlock"
+                          value=${gatePassword}
+                          onInput=${e => { setGatePassword(e.target.value); setGateError(false) }}
+                          onKeyDown=${e => {
+                            if (e.isComposing) return
+                            if (e.key === 'Enter') { e.preventDefault(); submitGate() }
+                            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelGate() }
+                          }}
+                          aria-label="Password to unlock site"
+                        />
+                      </div>
+                      ${gateError && html`<div class="lock-gate-error">Incorrect password</div>`}
+                    </div>
+                  `
+                  : html`
+                    <div class="overlay-input-wrap">
+                      <${Suggestions}
+                        items=${filteredHistory}
+                        selectedIdx=${selectedIdx}
+                        onSelect=${(h) => dismissAndNavigate(h.url)}
+                        onHover=${(i) => setSelectedIdx(i)}
+                        listRef=${listRef}
+                      />
+                      <div class="url-input-row">
+                        <input
+                          ref=${inputRef}
+                          class="url-input"
+                          type="text"
+                          placeholder="Search or enter a URL..."
+                          value=${query}
+                          onInput=${e => { setQuery(e.target.value); setSelectedIdx(-1) }}
+                          onKeyDown=${onKeyDown}
+                          role="combobox"
+                          aria-expanded=${filteredHistory.length > 0}
+                          aria-controls="suggestions-list"
+                          aria-activedescendant=${selectedIdx >= 0 ? `suggestion-${selectedIdx}` : undefined}
+                          aria-autocomplete="list"
+                          aria-label="Search or enter URL"
+                        />
+                        ${activeDomain && html`<${LockButton} locked=${isLocked} onClick=${toggleLock} />`}
+                      </div>
+                    </div>
+                  `
+                }
               </div>
             </div>
           `
