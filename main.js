@@ -5,15 +5,8 @@ const fs = require('fs')
 const crypto = require('crypto')
 const yaml = require('js-yaml')
 const semver = require('semver')
-
-// ── Protocol registration ────────────────────────────────────────────────────
-// Register in packaged builds so macOS lists the app in default browser settings.
-// process.defaultApp is true during `electron .` dev runs — skip there to avoid
-// the "switch default browser?" prompt.
-if (!process.defaultApp) {
-  app.setAsDefaultProtocolClient('http')
-  app.setAsDefaultProtocolClient('https')
-}
+const { createCatalog } = require('./plugins/catalog')
+const { createSiteRules } = require('./plugins/site-rules')
 
 // Buffer for URLs received before the app is ready
 let pendingUrl = null
@@ -39,9 +32,10 @@ function openUrlInBrowser(url) {
 }
 
 // ── Paths ──────────────────────────────────────────────────────────────────────
-const HOME = require('os').homedir()
+const HOME = app.getPath('home')
 const LEGACY_DATA_DIR = path.join(HOME, '.browser')
 const DATA_DIR = path.join(HOME, '.general-browser')
+const PLUGINS_DIR = path.join(DATA_DIR, 'plugins')
 const SITES_DIR = path.join(DATA_DIR, 'sites')
 const USER_UI_DIR = path.join(DATA_DIR, 'ui')
 const LEGACY_SOURCES_DIR = path.join(DATA_DIR, 'sources')
@@ -142,7 +136,9 @@ rules:
 - \`css\` / \`js\` paths are relative to \`~/.general-browser/\` (so they begin with \`sites/\`).
 - CSS is injected after page load. Use \`!important\` to override site styles.
 - JS runs in the page's main world with full DOM access.
-- For SPAs, listen for navigation events — pages don't fully reload.
+- Use \`ctx.on(target, event, handler)\` for managed listeners, including SPA navigation.
+- Use \`ctx.effect(() => cleanup)\` or \`ctx.onDispose(cleanup)\` for other resources.
+- Cleanup runs when a rule is disabled, replaced, or stops matching the URL.
 - Prefer CSS-only solutions when possible.
 
 ## Adding or editing a rule
@@ -284,10 +280,28 @@ function ensureDataDir() {
   migrateLegacyDataDir()
   fs.mkdirSync(DATA_DIR, { recursive: true })
   migrateSourcesLayout()
+  // Seed disabled examples once. Never overwrite or restore removed plugins.
+  if (!dataExists('plugins')) {
+    copyDirRecursive(path.join(__dirname, 'examples/plugins'), PLUGINS_DIR)
+  }
 
   // Seed sites/ from the built-in sites the first time we run.
   if (!dataExists('sites')) {
     copyDirRecursive(BUILTIN_SITES, SITES_DIR)
+  } else {
+    // Upgrade only byte-identical copies of the original seeded scripts.
+    const originals = {
+      'instagram/script.js': 'f7e3d67684e28e43f743c5b728cb4c7c3b30f9188617463e5a884c434acaa2fe',
+      'youtube/script.js': 'e9ca87763f96998882cf29dbc301112bf0cc3b60efcd7c3c2f0acfc799a93c4e',
+    }
+    for (const [file, hash] of Object.entries(originals)) {
+      const target = path.join(SITES_DIR, file)
+      try {
+        if (fs.existsSync(target) && hashFile(target) === hash) {
+          dataWrite('sites/' + file, fs.readFileSync(path.join(BUILTIN_SITES, file), 'utf8'))
+        }
+      } catch (error) { console.warn('Could not migrate site rule', file, error) }
+    }
   }
 
   // In packaged builds, the app reads the UI from ~/.general-browser/ui/.
@@ -481,13 +495,6 @@ function saveSitesConfig(config) {
   dataWrite('sites/sites.yaml', yaml.dump(config))
 }
 
-function urlMatchesPattern(url, pattern) {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-  return new RegExp('^' + escaped + '$').test(url)
-}
-
 function readSiteFile(relativePath) {
   // Rule paths are relative to DATA_DIR (they begin with "sites/...").
   // Resolution chain: user's sites dir -> built-in (fallback for refs the user deleted).
@@ -501,27 +508,8 @@ function readSiteFile(relativePath) {
   return null
 }
 
-function injectSiteRules(webContents, url) {
-  const config = loadSitesConfig()
-  for (const rule of config.rules) {
-    if (!rule.enabled) continue
-    const matched = rule.matches.some(p => urlMatchesPattern(url, p))
-    if (!matched) continue
-
-    if (Array.isArray(rule.css)) {
-      for (const cssPath of rule.css) {
-        const css = readSiteFile(cssPath)
-        if (css != null) webContents.insertCSS(css).catch(() => {})
-      }
-    }
-
-    if (Array.isArray(rule.js)) {
-      for (const jsPath of rule.js) {
-        const code = readSiteFile(jsPath)
-        if (code != null) webContents.executeJavaScript(code).catch(() => {})
-      }
-    }
-  }
+function refreshSiteRules() {
+  for (const state of windows.values()) state.siteRules.refresh()
 }
 
 // ── Per-window state ───────────────────────────────────────────────────────────
@@ -637,10 +625,7 @@ function createWindowState({ showOverlay = false } = {}) {
     addToHistory(navUrl, state.title)
     notifyUI(state)
   })
-  state.view.webContents.on('did-finish-load', () => {
-    const url = state.view.webContents.getURL()
-    if (url) injectSiteRules(state.view.webContents, url)
-  })
+  state.siteRules = createSiteRules(state.view.webContents, loadSitesConfig, readSiteFile)
   state.view.webContents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
     // ERR_ABORTED (-3) fires during normal navigation; ignore it.
     if (!isMainFrame || errorCode === -3) return
@@ -652,7 +637,8 @@ function createWindowState({ showOverlay = false } = {}) {
     })
     state.view.webContents.loadURL('file://' + errorPage + '?' + params.toString())
   })
-  state.view.webContents.on('did-navigate-in-page', (_e, navUrl) => {
+  state.view.webContents.on('did-navigate-in-page', (_e, navUrl, isMainFrame) => {
+    if (!isMainFrame) return
     state.url = navUrl
     notifyUI(state)
   })
@@ -1056,10 +1042,34 @@ ipcMain.handle('install-app-update', () => {
 ipcMain.handle('get-app-version', () => app.getVersion())
 ipcMain.handle('is-dev-mode', () => !app.isPackaged)
 
+const catalog = createCatalog({
+  builtins: [{
+    id: 'address-bar',
+    name: 'Address bar',
+    description: 'Show history suggestions, plugin commands, and the site lock button.',
+    entry: './plugins/address-bar/index.js',
+  }],
+  list: dataList, exists: dataExists, read: dataReadText, write: dataWrite, resolve: resolveDataPath,
+})
+
+function notifyPluginsChanged() {
+  for (const { overlayView } of windows.values()) {
+    if (!overlayView.webContents.isDestroyed()) overlayView.webContents.send('plugins-changed')
+  }
+}
+
+ipcMain.handle('list-plugins', () => catalog.discover())
+ipcMain.handle('open-plugins-dir', () => shell.openPath(PLUGINS_DIR))
+ipcMain.handle('update-plugin', (_e, id, change) => {
+  catalog.update(id, change)
+  notifyPluginsChanged()
+})
+
 ipcMain.handle('get-site-rules', () => loadSitesConfig())
 
 ipcMain.handle('save-site-rules', (_e, config) => {
   saveSitesConfig(config)
+  refreshSiteRules()
   return { success: true }
 })
 
@@ -1286,16 +1296,23 @@ ipcMain.handle('fs-delete',      async (_e, n) => {
 ipcMain.handle('fs-exists',      (_e, n)    => wrap(() => fsExists(n)))
 ipcMain.handle('fs-list',        (_e, p)    => wrap(() => fsList(p)))
 
-ipcMain.handle('is-default-browser', () => {
-  return app.isDefaultProtocolClient('https')
-})
+// The bundle declares the schemes it supports. Request ownership only on a
+// Settings button click, since the request can trigger a macOS confirmation.
+const webSchemes = ['https', 'http']
+ipcMain.handle('is-default-browser', () =>
+  webSchemes.every(scheme => app.isDefaultProtocolClient(scheme)))
 
-ipcMain.handle('set-default-browser', () => {
-  if (process.platform === 'darwin') {
-    // On macOS, open the Default Browser system preference pane
-    shell.openExternal('x-apple.systempreferences:com.apple.Desktop-Settings.extension?Defaults')
+ipcMain.handle('set-default-browser', async () => {
+  if (!app.isPackaged) {
+    // Never register the development Electron executable as the browser.
+    if (process.platform === 'darwin') {
+      await shell.openExternal('x-apple.systempreferences:com.apple.Desktop-Settings.extension?Defaults')
+    }
+    return
   }
-  return { success: true }
+  for (const scheme of webSchemes) {
+    if (!app.isDefaultProtocolClient(scheme)) app.setAsDefaultProtocolClient(scheme)
+  }
 })
 
 ipcMain.handle('get-ui-paths', () => ({
@@ -1324,7 +1341,7 @@ function stopWatchers() {
 
 function startWatchers() {
   stopWatchers()
-  const dirs = []
+  const dirs = [{ dir: PLUGINS_DIR, type: 'plugins' }]
   const uiPath = getUIPath()
   const sitesPath = getSitesPath()
   if (uiPath) dirs.push({ dir: uiPath, type: 'ui' })
@@ -1350,12 +1367,10 @@ function startWatchers() {
             }
             state.overlayView.webContents.send('source-changed')
           }
+        } else if (type === 'plugins') {
+          notifyPluginsChanged()
         } else {
-          // sites changed — re-inject CSS/JS on all windows
-          for (const state of windows.values()) {
-            const url = state.view?.webContents.getURL()
-            if (url) injectSiteRules(state.view.webContents, url)
-          }
+          refreshSiteRules()
         }
       }, 300))
       watchers.push(watcher)

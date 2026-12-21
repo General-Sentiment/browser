@@ -1,3 +1,4 @@
+import { PluginSettings } from './plugins.js'
 import { html, useState, useEffect } from './lib/preact.js'
 
 function Setting({ title, hint, children }) {
@@ -5,14 +6,14 @@ function Setting({ title, hint, children }) {
     <div class="settings-field">
       <div>
         <h3 class="settings-label">${title}</h3>
-        <p class="settings-hint">${hint}</p>
+        ${hint && html`<p class="settings-hint">${hint}</p>`}
       </div>
       <div class="settings-actions">${children}</div>
     </div>
   `
 }
 
-export function SettingsView({ onBack }) {
+export function SettingsView({ onBack, plugins }) {
   const [settings, setSettings] = useState(null)
   const [uiPaths, setUIPaths] = useState(null)
   const [liveUIStatus, setUpdateStatus] = useState(null)
@@ -20,12 +21,13 @@ export function SettingsView({ onBack }) {
   const [liveDefault, setIsDefault] = useState(null)
   const [historyCount, setHistoryCount] = useState(null)
   const [message, setMessage] = useState('')
-  // { status: 'idle' | 'available' | 'downloading' | 'ready' | 'error', version?, percent?, error? }
+  // { status: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'error', version?, percent?, error? }
   const [liveUpdate, setAppUpdate] = useState({ status: 'idle' })
   const [appVersion, setAppVersion] = useState('')
   const [devMode, setDevMode] = useState(false)
   const [preview, setPreview] = useState({})
   const appUpdate = preview.appUpdate ?? liveUpdate
+  const version = appUpdate.version ? `Version ${appUpdate.version}` : 'A new version'
   const pending = preview.pending ?? liveUIStatus?.pending
   const isDefault = preview.isDefault ?? liveDefault
 
@@ -35,12 +37,16 @@ export function SettingsView({ onBack }) {
   const [lockDraft, setLockDraft] = useState('')
   const [lockSaved, setLockSaved] = useState(false)
 
+  function refreshDefaultBrowser() {
+    window.browser.isDefaultBrowser().then(setIsDefault)
+  }
+
   function refresh() {
     window.browser.getSettings().then(setSettings)
     window.browser.getUIPaths().then(setUIPaths)
     window.browser.getUpdateStatus().then(setUpdateStatus)
     window.browser.getSiteRules().then(setSiteRules)
-    window.browser.isDefaultBrowser().then(setIsDefault)
+    refreshDefaultBrowser()
     window.browser.getHistory().then(h => setHistoryCount(h.length))
     window.browser.getAppVersion().then(setAppVersion)
     window.browser.isDevMode().then(setDevMode)
@@ -52,7 +58,12 @@ export function SettingsView({ onBack }) {
 
   useEffect(() => {
     refresh()
-    return window.browser.onAppUpdateState(setAppUpdate)
+    const unsubscribe = window.browser.onAppUpdateState(setAppUpdate)
+    window.addEventListener('focus', refreshDefaultBrowser)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('focus', refreshDefaultBrowser)
+    }
   }, [])
 
   // Keep the password draft in sync with whatever's saved.
@@ -163,48 +174,51 @@ export function SettingsView({ onBack }) {
         <h1>Settings</h1>
         <p class="settings-subtitle">Manage your browsing preferences and customize General Browser.</p>
 
-        ${appUpdate.status !== 'idle' && appUpdate.status !== 'error' && html`
-          <div class="settings-update-banner">
-            <span class="settings-update-text">${appUpdate.status === 'ready'
-              ? `v${appUpdate.version} ready to install`
-              : `v${appUpdate.version || ''} is available`}</span>
-            ${appUpdate.status === 'ready'
-              ? html`<button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
-                  const r = await window.browser.installAppUpdate()
-                  if (r && !r.success) setAppUpdate({ status: 'error', error: r.error })
-                }}>Restart to Update</button>`
-              : appUpdate.status === 'downloading'
-                ? html`<button class="settings-btn" disabled>${appUpdate.percent
-                    ? `Downloading ${Math.round(appUpdate.percent)}%`
-                    : 'Downloading...'}</button>`
-                : html`<button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
-                    const result = await window.browser.downloadAppUpdate()
-                    if (!result.success) setAppUpdate({ status: 'error', error: result.error })
-                  }}>Update</button>`
-            }
-          </div>
-        `}
+        ${(appUpdate.status !== 'idle' || pending) && html`<h2>Updates</h2>`}
         ${appUpdate.status === 'error' && html`
-          <div class="settings-update-banner">
-            <span class="settings-update-text">Update failed</span>
-            <button class="settings-btn" disabled=${!!preview.appUpdate} onClick=${async () => {
-              setAppUpdate({ status: 'idle' })
+          <${Setting} title="Update failed" hint=${appUpdate.error || 'Browser couldn’t complete the update.'}>
+            <button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
+              setAppUpdate({ status: 'checking' })
               const r = await window.browser.checkForAppUpdate()
-              if (r.available) setAppUpdate({ status: 'available', version: r.version })
+              if (r.error) setAppUpdate({ status: 'error', error: r.error })
+              else if (r.available) setAppUpdate({ status: 'available', version: r.version })
+              else setAppUpdate({ status: 'idle' })
             }}>Retry</button>
-          </div>
-          ${appUpdate.error && html`<p class="settings-hint settings-update-hint">${appUpdate.error}</p>`}
+          <//>
         `}
-
+        ${appUpdate.status === 'checking' && html`
+          <${Setting} title="Browser update" hint="Checking for updates…">
+            <button class="settings-btn" disabled>Retry</button>
+          <//>
+        `}
+        ${appUpdate.status === 'available' && html`
+          <${Setting} title="Browser update available" hint=${version}>
+            <button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
+              const result = await window.browser.downloadAppUpdate()
+              if (!result.success) setAppUpdate({ status: 'error', error: result.error })
+            }}>Update</button>
+          <//>
+        `}
+        ${appUpdate.status === 'downloading' && html`
+          <${Setting} title="Downloading update" hint=${version}>
+            <span class="settings-hint">${appUpdate.percent == null ? 'Downloading…' : `${Math.round(appUpdate.percent)}%`}</span>
+          <//>
+        `}
+        ${appUpdate.status === 'ready' && html`
+          <${Setting} title="Browser update ready" hint=${`${version} will install when you restart Browser.`}>
+            <button class="settings-btn" disabled=${preview.appUpdate !== undefined} onClick=${async () => {
+              const r = await window.browser.installAppUpdate()
+              if (r && !r.success) setAppUpdate({ status: 'error', error: r.error })
+            }}>Restart to update</button>
+          <//>
+        `}
         ${pending && html`
-          <div class="settings-update-banner">
-            <span class="settings-update-text">UI Update Available</span>
+          <${Setting} title="UI update available" hint=${html`Open <code>~/.general-browser</code> in your coding agent and ask it to merge the updated UI with your changes.`}>
             <button class="settings-btn" disabled=${preview.pending !== undefined} onClick=${async () => {
               await window.browser.prepareUpdate()
               window.browser.openPath(uiPaths.dataDir)
-            }}>Open</button>
-          </div>
-          <p class="settings-hint settings-update-hint">The built-in UI has changed upstream. Open <code>~/.general-browser</code> in Claude Code, Codex, or your agent of choice and ask it to merge the update.</p>
+            }}>Open folder</button>
+          <//>
         `}
 
         <h2>General</h2>
@@ -228,7 +242,7 @@ export function SettingsView({ onBack }) {
             ? html`<button class="settings-btn" disabled>Default</button>`
             : html`<button class="settings-btn" disabled=${preview.isDefault !== undefined} onClick=${async () => {
                 await window.browser.setDefaultBrowser()
-                setTimeout(() => window.browser.isDefaultBrowser().then(setIsDefault), 1000)
+                setTimeout(refreshDefaultBrowser, 1000)
               }}>Set as default</button>`
           }
         <//>
@@ -300,6 +314,8 @@ export function SettingsView({ onBack }) {
           : html`<div class="settings-value-default">No window size presets</div>`
         }
 
+        <${PluginSettings} snapshot=${plugins} Setting=${Setting} />
+
         <h2>Site rules</h2>
         <${Setting} title="Custom styles and scripts" hint="Apply CSS and JavaScript to matching sites. Select a rule to open its folder.">
           <button class="settings-btn" onClick=${() => window.browser.openSitesDir()}>Open folder</button>
@@ -344,11 +360,11 @@ export function SettingsView({ onBack }) {
             <p class="settings-hint">Preview changes until you close Settings.</p>
 
             <div class="dev-tools-group">
-              <label class="dev-tools-label" for="preview-banner">App update banner</label>
+              <label class="dev-tools-label" for="preview-banner">App update status</label>
               <div class="settings-actions">
                 <select id="preview-banner" value=${appUpdate.status} onChange=${e => {
                   const status = e.target.value
-                  setPreview({ ...preview, appUpdate: { status, version: '1.0.0', percent: 50 } })
+                  setPreview({ ...preview, appUpdate: { status, version: '1.0.0', percent: 50, error: 'No published versions on GitHub' } })
                 }}>
                   <option value="idle">Hidden</option>
                   <option value="available">Available</option>

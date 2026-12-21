@@ -1,0 +1,3 @@
+name: Open saved page
+description: Open a page from your reading list without removing it.
+requires: [reading-list]

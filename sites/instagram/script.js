@@ -1,16 +1,10 @@
-// Redirect homepage to the Following feed.
-// Instagram is a SPA, so we observe URL changes via history API.
+// Follow SPA navigations without replacing the page's history methods.
 function checkRedirect() {
-  if (location.pathname === "/" && !location.search.includes("variant=following")) {
-    location.replace("/?variant=following");
+  if (location.pathname === '/' && !location.search.includes('variant=following')) {
+    location.replace('/?variant=following')
   }
 }
 
-checkRedirect();
-
-// Patch pushState/replaceState to detect SPA navigations
-const origPush = history.pushState;
-const origReplace = history.replaceState;
-history.pushState = function() { origPush.apply(this, arguments); checkRedirect(); };
-history.replaceState = function() { origReplace.apply(this, arguments); checkRedirect(); };
-window.addEventListener("popstate", checkRedirect);
+if (typeof ctx === 'undefined') window.navigation.addEventListener('currententrychange', checkRedirect)
+else ctx.on(window.navigation, 'currententrychange', checkRedirect)
+checkRedirect()

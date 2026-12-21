@@ -1,9 +1,6 @@
 import { html } from '../lib/preact.js'
 
-// A padlock whose shackle springs open/closed. The shackle pivots about its
-// right leg (transform-origin in style.css), so on unlock the left leg lifts
-// up and out of the body. The spring comes from the cubic-bezier on the
-// transform transition.
+// The shackle pivots about its right leg (transform-origin in style.css).
 export function LockGlyph({ locked, size = 20 }) {
   return html`
     <svg

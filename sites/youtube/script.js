@@ -10,4 +10,5 @@ function checkRedirects() {
 }
 
 checkRedirects();
-document.addEventListener("yt-navigate-finish", checkRedirects);
+if (typeof ctx === "undefined") document.addEventListener("yt-navigate-finish", checkRedirects);
+else ctx.on(document, "yt-navigate-finish", checkRedirects);

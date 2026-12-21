@@ -9,6 +9,7 @@ export {
 export {
   useState,
   useEffect,
+  useLayoutEffect,
   useRef,
   useCallback,
   useMemo,

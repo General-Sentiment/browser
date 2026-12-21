@@ -4,6 +4,8 @@
   "private": true,
   "main": "main.js",
   "scripts": {
+    "test": "node --test",
+    "test:electron": "ELECTRON_RUN_AS_NODE= electron scripts/smoke-site-rules.js && ELECTRON_RUN_AS_NODE= electron scripts/smoke-plugins.js && ELECTRON_RUN_AS_NODE= electron scripts/smoke-default-browser.js",
     "start": "ELECTRON_RUN_AS_NODE= electron .",
     "build": "electron-builder --mac",
     "build:all": "electron-builder --mac --linux --win",
@@ -41,6 +43,8 @@
     "files": [
       "main.js",
       "preload.js",
+      "plugins/**/*.js",
+      "examples/plugins/**/*",
       "ui/**/*",
       "sites/**/*",
       "package.json"
@@ -50,6 +54,9 @@
       "sites/**/*"
     ],
     "mac": {
+      "protocols": [
+        { "name": "Web links", "role": "Viewer", "schemes": ["http", "https"] }
+      ],
       "target": [
         {
           "target": "dmg",

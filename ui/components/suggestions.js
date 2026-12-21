@@ -14,7 +14,7 @@ export function Suggestions({ items, selectedIdx, onSelect, onHover, listRef }) 
           onMouseEnter=${() => onHover(i)}
         >
           <span class="suggestion-title">${h.title}</span>
-          ${!h.isDomain && html`<span class="suggestion-url">${h.url}</span>`}
+          ${!h.isDomain && html`<span class="suggestion-url">${h.plugin || h.url}</span>`}
         </li>
       `)}
     </ul>

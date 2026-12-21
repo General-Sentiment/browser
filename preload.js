@@ -73,6 +73,14 @@ contextBridge.exposeInMainWorld('browser', {
   getUpdateStatus: ()    => ipcRenderer.invoke('get-update-status'),
   prepareUpdate:   ()    => ipcRenderer.invoke('prepare-update'),
   finalizeUpdate:  ()    => ipcRenderer.invoke('finalize-update'),
+  listPlugins: () => ipcRenderer.invoke('list-plugins'),
+  openPluginsDir: () => ipcRenderer.invoke('open-plugins-dir'),
+  updatePlugin: (id, change) => ipcRenderer.invoke('update-plugin', id, change),
+  onPluginsChanged: cb => {
+    const listener = () => cb()
+    ipcRenderer.on('plugins-changed', listener)
+    return () => { ipcRenderer.removeListener('plugins-changed', listener) }
+  },
   getSiteRules:    ()    => ipcRenderer.invoke('get-site-rules'),
   saveSiteRules:   (c)   => ipcRenderer.invoke('save-site-rules', c),
   openSiteRuleDir: (f)   => ipcRenderer.invoke('open-site-rule-dir', f),
